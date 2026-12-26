@@ -18,6 +18,10 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: go test -v ./... && go vet ./...
+      - name: Check known vulnerabilities
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          for os in linux windows; do GOOS="$os" "$(go env GOPATH)/bin/govulncheck" ./...; done
       - run: bash build.sh
       - run: bash -n install.sh build.sh scripts/release.sh
       - run: shellcheck -S error install.sh build.sh scripts/release.sh
