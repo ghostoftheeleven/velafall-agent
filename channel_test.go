@@ -45,14 +45,15 @@ func TestWakeDuringLongInterval(t *testing.T) {
 	wake := make(chan struct{}, 1)
 	s := state{server.URL, "secret", 4}
 	transport := server.Client().Transport.(*http.Transport)
-	c := openChannel(ctx, &websocket.Dialer{TLSClientConfig: transport.TLSClientConfig}, s, map[string]any{"type": "auth", "managed": false}, wake)
+	c, closeConn := openChannel(ctx, &websocket.Dialer{TLSClientConfig: transport.TLSClientConfig}, s, capabilities{}, wake)
 	if c == nil {
 		t.Fatal("handshake")
 	}
-	defer c.Close()
+	defer closeConn()
 	go c.ReadMessage()
 	done := make(chan struct{})
-	go func() { defer close(done); monitorLoop(ctx, client(transport), s, wake) }()
+	a := agent{client: client(transport), state: s}
+	go func() { defer close(done); a.monitorLoop(ctx, wake) }()
 	defer func() { cancel(); <-done }()
 	for i := 0; i < 2; i++ {
 		select {
@@ -88,9 +89,57 @@ func TestHeartbeatRetry(t *testing.T) {
 		}
 		cancel()
 	}))
-	monitorLoop(ctx, server.Client(), state{server.URL, "secret", 4}, nil)
+	agent{client: server.Client(), state: state{server.URL, "secret", 4}}.monitorLoop(ctx, nil)
 	server.Close()
 	if calls != 2 {
 		t.Fatal("no retry after temporary failure")
+	}
+}
+
+func TestChannelCancellation(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ready=%v", ready), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			closed := make(chan struct{})
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(closed)
+				c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.Close()
+				c.SetReadDeadline(time.Now().Add(4 * time.Second))
+				var auth map[string]any
+				if c.ReadJSON(&auth) != nil || len(auth) != 3 || auth["type"] != "auth" || auth["token"] != "local" || auth["managed"] != false {
+					t.Error("unexpected monitoring capabilities")
+					return
+				}
+				if ready {
+					c.WriteJSON(map[string]any{"type": "ready", "hostId": 4})
+				} else {
+					cancel()
+				}
+				if _, _, err := c.ReadMessage(); err == nil {
+					t.Error("unexpected command")
+				}
+			}))
+			defer srv.Close()
+			dial := &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}
+			c, release := openChannel(ctx, dial, state{srv.URL, "local", 4}, capabilities{}, nil)
+			if c != nil {
+				defer release()
+			}
+			if (c != nil) != ready {
+				t.Fatal("unexpected handshake outcome")
+			}
+			cancel()
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("socket not closed on cancellation")
+			}
+		})
 	}
 }

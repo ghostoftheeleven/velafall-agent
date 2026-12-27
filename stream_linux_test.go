@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,16 @@ import (
 
 func testJob() job {
 	return job{"job", "01a69571-514b-4d16-add2-ac387fcbff99", "vless-reality", "dementia-xray", "restart", time.Now().Add(2 * time.Minute).UnixMilli()}
+}
+
+func TestPluginModeChange(t *testing.T) {
+	// The same workers can be enabled individually or by automatic mode.
+	h := localHelpers{services: filepath.Join(t.TempDir(), "absent.sock")}
+	previous := h.capabilities()
+	previous.Automatic = !previous.Automatic
+	if !h.changed(t.Context(), previous) {
+		t.Fatal("stale autoPlugins flag would persist until an unrelated reconnect")
+	}
 }
 
 func TestStreamRoundTrip(t *testing.T) {
@@ -96,7 +107,7 @@ func TestStreamRoundTrip(t *testing.T) {
 	defer srv.Close()
 	for i := 0; i < 2; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		stream(ctx, &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}, state{srv.URL, token, 4}, dir, socket, true)
+		localHelpers{dir: dir, services: socket}.stream(ctx, &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}, state{srv.URL, token, 4}, capabilities{Managed: true}, nil)
 		select {
 		case ok := <-checked:
 			if !ok {
@@ -177,7 +188,7 @@ func TestStreamAuthBoundary(t *testing.T) {
 			defer srv.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			stream(ctx, &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}, state{srv.URL, "secret", 4}, dir, "", mode != "monitor")
+			localHelpers{dir: dir}.stream(ctx, &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}, state{srv.URL, "secret", 4}, capabilities{Managed: mode != "monitor"}, nil)
 			if requests.Load() != 1 {
 				t.Error("unexpected request count")
 			}
@@ -282,7 +293,7 @@ func TestTaskWSS(t *testing.T) {
 		ok = err != nil
 	}))
 	defer srv.Close()
-	streamWithWorkers(ctx, &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}, state{srv.URL, "secret", 4}, dir, "", true, socket, func() []string { return []string{"amneziawg"} }, nil)
+	localHelpers{dir: dir, tasks: socket}.stream(ctx, &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}, state{srv.URL, "secret", 4}, capabilities{Managed: true, Plugins: []string{"amneziawg"}}, nil)
 	select {
 	case ok := <-checked:
 		if !ok {
@@ -290,5 +301,66 @@ func TestTaskWSS(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("timeout")
+	}
+}
+
+func TestStreamCancellationWithActiveTask(t *testing.T) {
+	dir := t.TempDir()
+	socket := filepath.Join(dir, "tasks.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	task := helper.Task{ID: testJob().ID, Type: "pluginTask", PluginID: "amneziawg", Operation: "inspect", Payload: json.RawMessage("{}"), ExpiresAt: time.Now().Add(time.Minute).UnixMilli()}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.Close()
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var auth channelAuth
+		if c.ReadJSON(&auth) != nil || !auth.Managed || !auth.Automatic {
+			t.Error("missing plugin permissions")
+			return
+		}
+		c.WriteJSON(map[string]any{"type": "ready", "hostId": 4})
+		c.WriteJSON(task)
+		c.ReadMessage()
+	}))
+	defer srv.Close()
+	h := localHelpers{dir: dir, tasks: socket}
+	dial := &websocket.Dialer{TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.stream(ctx, dial, state{srv.URL, "local", 4}, capabilities{Managed: true, Automatic: true, Plugins: []string{task.PluginID}}, nil)
+	}()
+	ln.(*net.UnixListener).SetDeadline(time.Now().Add(4 * time.Second))
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	var sent helper.Task
+	if json.NewDecoder(conn).Decode(&sent) != nil || sent.ID != task.ID {
+		t.Fatal("expected an active task")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stream did not wait for or cancel its workers")
+	}
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("helper was not disconnected: %v", err)
+	}
+	if claim(dir, testJob()) {
+		t.Fatal("disconnect lost the shared claim")
 	}
 }

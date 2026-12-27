@@ -2,6 +2,7 @@ import { createServer } from 'node:https';
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const [pfx, binary, ready, result] = process.argv.slice(2);
+const version = readFileSync('VERSION', 'utf8').trim();
 let secret, initialSample;
 const auditID = '80808080-1234-4789-abcd-000000000001';
 createServer({ pfx: readFileSync(pfx), passphrase: 'fixture' }, async (req, res) => {
@@ -31,7 +32,7 @@ createServer({ pfx: readFileSync(pfx), passphrase: 'fixture' }, async (req, res)
             sirenaJob:{id:auditID,action:'audit',expiresAt:Date.now()+60000}}}));
         }
         if (reading.sampledAt > initialSample && reading.job?.id === auditID && reading.job.state === 'succeeded' &&
-            typeof reading.response === 'boolean' && body.update?.release === 'v1.6.0') {
+            typeof reading.response === 'boolean' && body.version === version && body.update?.release === 'v' + version) {
           writeFileSync(result + '.sirena', 'ok');
         }
       }

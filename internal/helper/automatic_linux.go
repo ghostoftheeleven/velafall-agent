@@ -60,7 +60,9 @@ func officialFile(ctx context.Context, relative string) (io.ReadCloser, error) {
 	return res.Body, nil
 }
 
-func fetchAutomatic(ctx context.Context, id, digest string, get func(context.Context, string) (io.ReadCloser, error)) ([]byte, error) {
+type workerSource func(context.Context, string) (io.ReadCloser, error)
+
+func fetchAutomatic(ctx context.Context, id, digest string, get workerSource) ([]byte, error) {
 	if !supported(id) || !fullID.MatchString(digest) {
 		return nil, errors.New("неверный идентификатор или SHA-256")
 	}
@@ -81,6 +83,10 @@ func fetchAutomatic(ctx context.Context, id, digest string, get func(context.Con
 			return nil, errors.New("исполнитель отсутствует в официальном каталоге")
 		}
 	}
+	return downloadWorker(ctx, id, commit, digest, get)
+}
+
+func downloadWorker(ctx context.Context, id, commit, digest string, get workerSource) ([]byte, error) {
 	body, err := get(ctx, commit+"/plugins/"+id+"/worker.sh")
 	if err != nil {
 		return nil, err

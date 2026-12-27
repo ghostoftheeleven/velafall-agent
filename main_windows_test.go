@@ -25,7 +25,7 @@ func TestWindowsServiceReportsMetricsAndStops(t *testing.T) {
 		received <- struct{}{}
 	}))
 	defer panel.Close()
-	handler := service{client(panel.Client().Transport), state{Panel: panel.URL, Secret: "test", ID: 42}}
+	handler := agent{client: client(panel.Client().Transport), dir: t.TempDir(), state: state{Panel: panel.URL, Secret: "test", ID: 42}}
 	requests := make(chan svc.ChangeRequest, 1)
 	defer close(requests)
 	statuses := make(chan svc.Status, 4)

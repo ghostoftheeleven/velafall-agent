@@ -95,9 +95,10 @@ func TestRegistrationAndHeartbeat(t *testing.T) {
 	if err = enroll(ctx, c, dir, server.URL, token); err == nil || attempts.Load() != 2 {
 		t.Fatal("duplicate enrollment")
 	}
+	a := agent{client: c, state: s, dir: dir}
 	current := schedule{IntervalSeconds: 20}
 	for i := 0; i < 2; i++ {
-		if err = heartbeat(ctx, c, s, &current); err != nil {
+		if err = a.heartbeat(ctx, &current); err != nil {
 			t.Fatal(err)
 		}
 		if current.Revision != 3 || current.IntervalSeconds != 60 {

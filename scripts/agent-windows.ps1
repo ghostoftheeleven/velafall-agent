@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:TEST_RUNNER_TYPE -ne 'github-hosted') { throw 'CI only' }
 $dir = $env:RUNNER_TEMP
 $binary = "$dir\test-agent.exe"
-go build -ldflags '-X main.agentRelease=v1.6.0' -o $binary .
+$release = 'v' + (Get-Content -LiteralPath 'VERSION' -Raw).Trim()
+go build -ldflags "-X main.agentRelease=$release" -o $binary .
 if ($LASTEXITCODE) { throw 'go build failed' }
 $hash = (Get-FileHash $binary).Hash
 $cert = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\LocalMachine\My

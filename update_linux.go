@@ -4,8 +4,9 @@ import (
 	"context"
 	"os"
 	"os/exec"
-	"syscall"
 	"time"
+
+	"velafall/agent/internal/helper"
 )
 
 func updateFiles(dir string) updatePaths {
@@ -17,42 +18,39 @@ func updateFiles(dir string) updatePaths {
 
 func installedRelease(_ updatePaths) string { return agentRelease }
 
+const agentUnit = "velafall-agent.service"
+
 type systemAgent struct{}
 
-func systemAction(action string) error {
+func systemAction(action, unit string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "/usr/bin/systemctl", action, "velafall-agent.service").Run()
+	return exec.CommandContext(ctx, "/usr/bin/systemctl", action, unit).Run()
 }
 func (systemAgent) start() error {
 	// The managed helper is a long-lived process using the same binary.
 	// Reload it on upgrade and rollback without enabling an inactive service.
 	var helperErr error
 	if _, err := os.Stat("/etc/velafall-agent-helper.installed"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		helperErr = exec.CommandContext(ctx, "/usr/bin/systemctl", "try-restart", "velafall-agent-helper.service").Run()
+		helperErr = systemAction("try-restart", "velafall-agent-helper.service")
 	}
-	if err := systemAction("start"); err != nil {
+	if err := systemAction("start", agentUnit); err != nil {
 		return err
 	}
 	return helperErr
 }
-func (systemAgent) stop() error   { return systemAction("stop") }
-func (systemAgent) healthy() bool { return systemAction("is-active") == nil }
+func (systemAgent) stop() error   { return systemAction("stop", agentUnit) }
+func (systemAgent) healthy() bool { return systemAction("is-active", agentUnit) == nil }
 
 func scheduledUpdate() {
 	if os.Geteuid() != 0 {
 		return
 	}
-	lock, err := os.OpenFile("/run/velafall-agent-install.lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := helper.LockInstallation()
 	if err != nil {
 		return
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return
-	}
 	paths := updateFiles(defaultStateDir)
 	live, err := os.Stat("/proc/self/exe")
 	if err != nil {

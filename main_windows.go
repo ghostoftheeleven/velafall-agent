@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"errors"
-	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"time"
 	"unsafe"
 
@@ -49,42 +47,33 @@ type memoryStatusEx struct {
 	TotalVirtual, AvailVirtual, AvailExtendedVirtual uint64
 }
 
-func sample() (metrics, error) {
+func (m *metrics) sampleHost() error {
 	// Windows has no Linux load average. Send JSON null for load1.
-	m := metrics{Version: version, Arch: runtime.GOARCH, Platform: "windows", UptimeSeconds: uint64(windows.DurationSinceBoot() / time.Second)}
-	var err error
-	if m.Hostname, err = os.Hostname(); err != nil {
-		return m, err
-	}
+	m.Platform = "windows"
+	m.UptimeSeconds = uint64(windows.DurationSinceBoot() / time.Second)
 	var mem memoryStatusEx
 	mem.Length = uint32(unsafe.Sizeof(mem))
 	if ok, _, err := globalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&mem))); ok == 0 {
-		return m, err
+		return err
 	}
 	m.MemoryTotalBytes, m.MemoryAvailableBytes = mem.TotalPhys, mem.AvailPhys
 	dir, err := windows.GetWindowsDirectory()
 	if err != nil {
-		return m, err
+		return err
 	}
 	path, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
-		return m, err
+		return err
 	}
-	err = windows.GetDiskFreeSpaceEx(path, &m.DiskFreeBytes, &m.DiskTotalBytes, nil)
-	return m, err
+	return windows.GetDiskFreeSpaceEx(path, &m.DiskFreeBytes, &m.DiskTotalBytes, nil)
 }
 
-type service struct {
-	client *http.Client
-	state  state
-}
-
-func (s service) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
+func (a agent) Execute(_ []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan struct{})
-	go func() { defer close(done); monitor(ctx, s.client, s.state, agentStateDir) }()
+	go func() { defer close(done); a.monitor(ctx) }()
+	defer func() { cancel(); <-done }()
 	running := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 	status <- running
 	for request := range requests {
@@ -93,29 +82,29 @@ func (s service) Execute(_ []string, requests <-chan svc.ChangeRequest, status c
 			status <- running
 		case svc.Stop, svc.Shutdown:
 			status <- svc.Status{State: svc.StopPending}
-			cancel()
-			<-done
 			return false, 0
 		}
 	}
 	return false, 0
 }
 
-func runAgent(_ context.Context, c *http.Client, s state, dir string) error {
-	configureSirena(dir)
-	return svc.Run("velafall-agent", service{c, s})
+func (a agent) run(_ context.Context) error {
+	a.sirena = configureSirena(a.dir, readIndicators, defenderTask)
+	return svc.Run("velafall-agent", a)
+}
+
+type capabilities struct {
+	Managed bool `json:"managed"`
 }
 
 // Windows receives only control pings. All commands still arrive via HTTPS.
 func runStream(ctx context.Context, s state, _ string, wake chan<- struct{}) {
 	reconnect(ctx, func(dial *websocket.Dialer) {
-		c := openChannel(ctx, dial, s, map[string]any{"type": "auth", "token": s.Secret, "managed": false}, wake)
+		c, closeConn := openChannel(ctx, dial, s, capabilities{}, wake)
 		if c == nil {
 			return
 		}
-		defer c.Close()
-		stop := context.AfterFunc(ctx, func() { c.Close() })
-		defer stop()
+		defer closeConn()
 		_, _, _ = c.ReadMessage()
 	})
 }

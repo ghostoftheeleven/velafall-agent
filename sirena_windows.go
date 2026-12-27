@@ -7,7 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sync"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -15,64 +16,6 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
-
-// Only aggregate counts and security indicators leave the machine.
-// Nil means unknown (e.g. unavailable provider or insufficient permissions).
-type windowsIndicators struct {
-	Response          bool              `json:"response"`
-	Job               *windowsJobResult `json:"job,omitempty"`
-	SignatureAgeDays  *int              `json:"signatureAgeDays"`
-	LastQuickScanDays *int              `json:"lastQuickScanDays"`
-	LastFullScanDays  *int              `json:"lastFullScanDays"`
-	TamperProtection  *bool             `json:"tamperProtection"`
-	UAC               *bool             `json:"uac"`
-	SecureBoot        *bool             `json:"secureBoot"`
-	NLA               *bool             `json:"nla"`
-	Lockouts          *int              `json:"lockouts"`
-	LogClears         *int              `json:"logClears"`
-	Enabled           bool              `json:"enabled"`
-	SampledAt         int64             `json:"sampledAt"`
-	WindowMinutes     int               `json:"windowMinutes"`
-	Defender          *bool             `json:"defender"`
-	Firewall          *bool             `json:"firewall"`
-	RDP               *bool             `json:"rdp"`
-	FailedLogons      *int              `json:"failedLogons"`
-	Threats           *int              `json:"threats"`
-}
-
-func configureSirena(dir string) {
-	marker, err := os.ReadFile(filepath.Join(dir, "plugins.enabled"))
-	if err != nil || string(marker) != "sirena" {
-		return
-	}
-	collectSirena = windowsSensor(readIndicators, loadResponder(dir))
-}
-
-// Keep resource use independent of the heartbeat frequency. After disabling,
-// discard the cached sample so re-enabling starts a fresh observation.
-func windowsSensor(probe func(context.Context) windowsIndicators, responder *windowsResponder) func(context.Context, bool, *sirenaJob) any {
-	var mu sync.Mutex
-	var last time.Time
-	var data windowsIndicators
-	return func(ctx context.Context, enabled bool, job *sirenaJob) any {
-		mu.Lock()
-		defer mu.Unlock()
-		if !enabled {
-			data = windowsIndicators{}
-			last = time.Time{}
-			return map[string]bool{"enabled": false}
-		}
-		result, refresh := responder.process(ctx, job, time.Now())
-		if refresh || time.Since(last) >= time.Minute {
-			last = time.Now()
-			data = probe(ctx)
-			data.Enabled, data.SampledAt, data.WindowMinutes = true, last.UnixMilli(), 15
-		}
-		data.Response = responder.enabled && !responder.invalid
-		data.Job = result
-		return data
-	}
-}
 
 var (
 	eventAPI = windows.NewLazySystemDLL("wevtapi.dll")
@@ -210,4 +153,40 @@ func localPowerShell(ctx context.Context, script string) ([]byte, error) {
 	command.Dir = system
 	command.Env = append(os.Environ(), "PSModulePath="+filepath.Join(system, "WindowsPowerShell", "v1.0", "Modules"))
 	return command.Output()
+}
+
+func defenderTask(ctx context.Context, action string, start bool, started int64) string {
+	name, _ := defenderPolicy(action)
+	if name == "" {
+		return "denied"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	script := `
+ $ErrorActionPreference='Stop'
+ $svc = New-Object -ComObject Schedule.Service
+ $svc.Connect()
+ $task=$svc.GetFolder('\').GetTask('` + name + `')
+ `
+	if start {
+		script += `
+ if ($task.State -ne 3) { 'denied' }
+ else { $null = $task.Run($null); 'running' }
+ `
+	} else {
+		script += `
+ if ($task.State -in 2,4) { 'running' }
+ elseif ([DateTimeOffset]::new($task.LastRunTime).ToUnixTimeMilliseconds() -lt ` + strconv.FormatInt(started-1000, 10) + `) { 'unknown' }
+ elseif ($task.LastTaskResult -eq 0) { 'succeeded' }
+ else { 'failed' }
+ `
+	}
+	data, err := localPowerShell(ctx, script)
+	if err == nil {
+		switch state := strings.TrimSpace(string(data)); state {
+		case "running", "denied", "failed", "succeeded":
+			return state
+		}
+	}
+	return "unknown"
 }

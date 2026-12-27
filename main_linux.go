@@ -1,15 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"syscall"
+
 	"velafall/agent/internal/helper"
 )
 
@@ -38,15 +37,10 @@ func lockRegistration(dir string) (*os.File, error) {
 	return lock, nil
 }
 
-func sample() (metrics, error) {
-	m := metrics{Version: version, Arch: runtime.GOARCH}
-	var err error
-	if m.Hostname, err = os.Hostname(); err != nil {
-		return m, err
-	}
+func (m *metrics) sampleHost() error {
 	var stat syscall.Statfs_t
-	if err = syscall.Statfs("/", &stat); err != nil {
-		return m, err
+	if err := syscall.Statfs("/", &stat); err != nil {
+		return err
 	}
 	m.DiskTotalBytes = stat.Blocks * uint64(stat.Bsize)
 	m.DiskFreeBytes = stat.Bavail * uint64(stat.Bsize)
@@ -54,23 +48,30 @@ func sample() (metrics, error) {
 	for file, dest := range map[string]*float64{"/proc/uptime": &uptime, "/proc/loadavg": &load} {
 		data, err := os.ReadFile(file)
 		if err != nil {
-			return m, err
+			return err
 		}
 		if _, err = fmt.Sscan(string(data), dest); err != nil {
-			return m, err
+			return err
 		}
 	}
 	m.Load1 = &load
 	m.UptimeSeconds = uint64(uptime)
 	data, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
-		return m, err
+		return err
 	}
+	return m.readMemory(data)
+}
+
+func (m *metrics) readMemory(data []byte) error {
 	found := 0
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range bytes.Lines(data) {
+		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("Mem")) {
+			continue
+		}
 		var name, unit string
 		var kb uint64
-		if _, err = fmt.Sscan(line, &name, &kb, &unit); err != nil || unit != "kB" {
+		if _, err := fmt.Sscan(string(line), &name, &kb, &unit); err != nil || unit != "kB" {
 			continue
 		}
 		switch name {
@@ -83,9 +84,9 @@ func sample() (metrics, error) {
 		}
 	}
 	if found != 2 {
-		return m, errors.New("нет данных о памяти")
+		return errors.New("нет данных о памяти")
 	}
-	return m, nil
+	return nil
 }
 
 func runHelper() bool {
@@ -97,7 +98,7 @@ func runHelper() bool {
 	return false
 }
 
-func runAgent(ctx context.Context, c *http.Client, s state, dir string) error {
-	monitor(ctx, c, s, dir)
+func (a agent) run(ctx context.Context) error {
+	a.monitor(ctx)
 	return nil
 }

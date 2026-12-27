@@ -14,7 +14,7 @@ import (
 
 // Units must be specific to the approved plugin. Never accept arbitrary system
 // unit names, arguments, drop-ins or aliases from the network.
-func unitAllowed(r request) bool {
+func unitAllowed(r Request) bool {
 	return pluginName.MatchString(r.Plugin) && r.Plugin != "agent" && r.Plugin != "agent-helper" &&
 		r.Plugin != "panel" && r.Container == "velafall-"+r.Plugin+".service"
 }
@@ -24,7 +24,7 @@ func systemctl(ctx context.Context, args ...string) (string, error) {
 	data, err := cmd.Output()
 	return strings.TrimSpace(string(data)), err
 }
-func unitFingerprint(ctx context.Context, r request) (string, error) {
+func unitFingerprint(ctx context.Context, r Request) (string, error) {
 	invalid := errors.New("only a dedicated root-owned plugin unit is supported")
 	if !unitAllowed(r) {
 		return "", invalid
@@ -46,26 +46,26 @@ func unitFingerprint(ctx context.Context, r request) (string, error) {
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(body)), nil
 }
-func handleUnit(ctx context.Context, r request, fingerprint string) reply {
+func handleUnit(ctx context.Context, r Request, fingerprint string) Reply {
 	actual, err := unitFingerprint(ctx, r)
 	if err != nil || fingerprint != actual {
-		return reply{Error: "denied"}
+		return Reply{Error: "denied"}
 	}
 	switch r.Action {
 	case "start", "stop", "restart":
 		if _, err = systemctl(ctx, r.Action, r.Container); err != nil {
-			return reply{Error: "failed"}
+			return Reply{Error: "failed"}
 		}
 	case "status":
 	default:
-		return reply{Error: "denied"}
+		return Reply{Error: "denied"}
 	}
 	status, err := systemctl(ctx, "show", "--property=ActiveState", "--value", r.Container)
 	if err == nil && status == "active" {
-		return reply{OK: true, State: "running"}
+		return Reply{OK: true, State: "running"}
 	}
 	if err == nil && status == "inactive" {
-		return reply{OK: true, State: "stopped"}
+		return Reply{OK: true, State: "stopped"}
 	}
-	return reply{Error: "failed"}
+	return Reply{Error: "failed"}
 }

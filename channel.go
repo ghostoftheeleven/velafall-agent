@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +15,14 @@ import (
 )
 
 const maxFrame = 4096
+
+var jobID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+type channelAuth struct {
+	Type  string `json:"type"`
+	Token string `json:"token"`
+	capabilities
+}
 
 func readFrame(c *websocket.Conn, dest any) error {
 	kind, payload, err := c.ReadMessage()
@@ -28,37 +37,35 @@ func readFrame(c *websocket.Conn, dest any) error {
 	return nil
 }
 
-func openChannel(ctx context.Context, dial *websocket.Dialer, s state, auth map[string]any, wake chan<- struct{}) *websocket.Conn {
+// One cancellation handler covers the handshake and all later I/O. Call the
+// returned function on normal disconnect so reconnects do not retain handlers.
+func closeOnCancel(ctx context.Context, c io.Closer) func() {
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	return func() { stop(); c.Close() }
+}
+
+func openChannel(ctx context.Context, dial *websocket.Dialer, s state, caps capabilities, wake chan<- struct{}) (*websocket.Conn, func()) {
 	if !validOrigin(s.Panel) {
-		return nil
+		return nil, nil
 	}
 	c, response, err := dial.DialContext(ctx, "wss://"+strings.TrimPrefix(s.Panel, "https://")+"/api/agent/ws", nil)
 	if err != nil {
 		if response != nil {
 			response.Body.Close()
 		}
-		return nil
+		return nil, nil
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			c.Close()
-		}
-	}()
-	closeOnStop := context.AfterFunc(ctx, func() { c.Close() })
-	defer closeOnStop()
+	closeConn := closeOnCancel(ctx, c)
 	c.SetReadLimit(maxFrame)
 	c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if c.WriteJSON(auth) != nil {
-		return nil
-	}
 	var ready struct {
 		Type   string `json:"type"`
 		HostID int64  `json:"hostId"`
 	}
-	if readFrame(c, &ready) != nil || ready.Type != "ready" || ready.HostID != s.ID {
-		return nil
+	if c.WriteJSON(channelAuth{"auth", s.Secret, caps}) != nil || readFrame(c, &ready) != nil || ready.Type != "ready" || ready.HostID != s.ID {
+		closeConn()
+		return nil, nil
 	}
 
 	// Old panels send empty pings every 20 seconds. Only shorten the
@@ -79,8 +86,7 @@ func openChannel(ctx context.Context, dial *websocket.Dialer, s state, auth map[
 		}
 		return ping(data)
 	})
-	ok = true
-	return c
+	return c, closeConn
 }
 
 func reconnect(ctx context.Context, connect func(*websocket.Dialer)) {
@@ -103,10 +109,8 @@ func reconnect(ctx context.Context, connect func(*websocket.Dialer)) {
 				log.Print("Не удаётся удержать соединение WSS с панелью. Проверьте сеть и поддержку WebSocket на прокси")
 			}
 		}
-		select {
-		case <-ctx.Done():
+		if !waitForPoll(ctx, delay, nil) {
 			return
-		case <-time.After(delay):
 		}
 		delay = min(delay*2, 5*time.Second)
 	}

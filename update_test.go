@@ -27,9 +27,9 @@ func TestStrictReleaseUpgrade(t *testing.T) {
 	}
 }
 
-type releaseTransport func(*http.Request) (*http.Response, error)
+type testTransport func(*http.Request) (*http.Response, error)
 
-func (f releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestOfficialReleaseOnly(t *testing.T) {
 	name := runtime.GOOS + "-" + runtime.GOARCH
 	if runtime.GOOS == "windows" {
@@ -38,7 +38,7 @@ func TestOfficialReleaseOnly(t *testing.T) {
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("binary")))
 	for _, mode := range []string{"success", "wrong arch", "invalid digest", "redirect", "draft", "wrong tag", "tampered"} {
 		t.Run(mode, func(t *testing.T) {
-			transport := releaseTransport(func(r *http.Request) (*http.Response, error) {
+			transport := testTransport(func(r *http.Request) (*http.Response, error) {
 				if r.Header.Get("Authorization") != "" {
 					t.Fatal("secret sent")
 				}
@@ -155,5 +155,63 @@ func TestVersionSync(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("CHANGELOG.md must start with %q", wantHeader)
+	}
+}
+
+func TestUpdateStateAndConsent(t *testing.T) {
+	before := agentRelease
+	t.Cleanup(func() { agentRelease = before })
+	agentRelease = "v2.1.3"
+	dir := t.TempDir()
+	p := updatePaths{request: filepath.Join(dir, "request"), status: filepath.Join(dir, "status")}
+	const desired = "v2.2.0:41"
+	expect := func(state, target string) {
+		t.Helper()
+		if got := p.current(); got == nil || *got != (agentUpdate{agentRelease, state, target}) {
+			t.Fatalf("got %+v, want %s %s", got, state, target)
+		}
+	}
+	// The installer, never a heartbeat, enables updates.
+	p.acknowledge(desired)
+	if p.current() != nil {
+		t.Fatal("update request created without permission")
+	}
+	if err := os.WriteFile(p.request, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	expect("idle", "")
+	p.acknowledge(desired)
+	if got := smallFile(p.request); got != agentRelease+" "+desired {
+		t.Fatal(got)
+	}
+	expect("pending", desired)
+	// Preserve the failure of the same request even if it is still queued.
+	if err := p.report("pending " + desired); err != nil {
+		t.Fatal(err)
+	}
+	stale := time.Now().Add(-11 * time.Minute)
+	if err := os.Chtimes(p.status, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	expect("failed", desired)
+	p.acknowledge("v2.2.0:42")
+	expect("pending", "v2.2.0:42")
+	if err := p.report("idle"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p.request, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	expect("idle", "")
+	p.acknowledge("v2.0.0:43")
+	if got := smallFile(p.request); got != agentRelease+" " {
+		t.Fatal("downgrade request persisted")
+	}
+	if err := os.Remove(p.request); err != nil {
+		t.Fatal(err)
+	}
+	p.acknowledge(desired)
+	if _, err := os.Stat(p.request); !os.IsNotExist(err) || p.current() != nil {
+		t.Fatal("updates were re-enabled after revocation")
 	}
 }
