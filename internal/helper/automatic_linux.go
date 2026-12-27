@@ -31,16 +31,33 @@ func automaticAllowed(id string) bool {
 	return os.IsNotExist(err)
 }
 
+type workerRelease struct {
+	ABI     int               `json:"abi"`
+	Commit  string            `json:"commit"`
+	Workers map[string]string `json:"workers"`
+}
+
+func (r workerRelease) valid(id string) bool {
+	return r.ABI == 1 && revision.MatchString(r.Commit) && fullID.MatchString(r.Workers[id])
+}
+
 func catalogCommit(data []byte, id, digest string) string {
 	var index struct {
-		ABI     int               `json:"abi"`
-		Commit  string            `json:"commit"`
-		Workers map[string]string `json:"workers"`
+		workerRelease
+		Previous json.RawMessage `json:"previous"`
 	}
-	if !supported(id) || !fullID.MatchString(digest) || json.Unmarshal(data, &index) != nil || index.ABI != 1 || !revision.MatchString(index.Commit) || index.Workers[id] != digest {
+	if !supported(id) || !fullID.MatchString(digest) || json.Unmarshal(data, &index) != nil || !index.valid(id) {
 		return ""
 	}
-	return index.Commit
+	if index.Workers[id] == digest {
+		return index.Commit
+	}
+	// Read one prior release only, and only for a currently listed worker.
+	var previous workerRelease
+	if len(index.Previous) != 0 && json.Unmarshal(index.Previous, &previous) == nil && previous.valid(id) && previous.Workers[id] == digest {
+		return previous.Commit
+	}
+	return ""
 }
 
 func officialFile(ctx context.Context, relative string) (io.ReadCloser, error) {
