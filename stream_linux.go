@@ -42,10 +42,12 @@ type localHelpers struct {
 }
 
 type capabilities struct {
-	Managed   bool             `json:"managed"`
-	Automatic bool             `json:"autoPlugins,omitempty"`
-	Plugins   []string         `json:"pluginTasks,omitempty"`
-	Services  []helper.Service `json:"services,omitempty"`
+	revision   string
+	WorkerPins *map[string]string `json:"workerPins,omitempty"`
+	Managed    bool               `json:"managed"`
+	Automatic  bool               `json:"autoPlugins,omitempty"`
+	Plugins    []string           `json:"pluginTasks,omitempty"`
+	Services   []helper.Service   `json:"services,omitempty"`
 }
 
 func (h localHelpers) capabilities() capabilities {
@@ -57,12 +59,12 @@ func (h localHelpers) capabilities() capabilities {
 			return capabilities{}
 		}
 	}
-	return capabilities{Managed: true, Plugins: plugins, Automatic: automatic}
+	return capabilities{Managed: true, Plugins: plugins, Automatic: automatic, revision: helper.WorkerRevision(plugins)}
 }
 
 func (h localHelpers) changed(ctx context.Context, previous capabilities) bool {
 	next := h.capabilities()
-	if next.Managed != previous.Managed || next.Automatic != previous.Automatic || !slices.Equal(next.Plugins, previous.Plugins) {
+	if next.Managed != previous.Managed || next.revision != previous.revision || next.Automatic != previous.Automatic || !slices.Equal(next.Plugins, previous.Plugins) {
 		return true
 	}
 	if !next.Managed {
@@ -155,6 +157,10 @@ func (h localHelpers) stream(ctx context.Context, dial *websocket.Dialer, s stat
 func runStream(ctx context.Context, s state, dir string, wake chan<- struct{}) {
 	h := localHelpers{dir, helper.ServiceSocket, helper.TaskSocket}
 	reconnect(ctx, func(dial *websocket.Dialer) {
-		h.stream(ctx, dial, s, h.capabilities(), wake)
+		caps := h.capabilities()
+		if len(caps.Plugins) > 0 {
+			caps.WorkerPins = listWorkerPins(ctx, h.tasks, caps.Plugins)
+		}
+		h.stream(ctx, dial, s, caps, wake)
 	})
 }

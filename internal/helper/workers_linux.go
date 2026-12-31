@@ -131,3 +131,41 @@ func disableWorker(id string) error {
 func saveWorker(path string, body []byte) error {
 	return atomicfile.Write(path, ".worker-*", body, 0)
 }
+
+// A change in the local file identity refreshes the handshake even if the
+// permitted plugin IDs have not changed. Only digests leave the machine.
+func WorkerRevision(ids []string) string {
+	h := sha256.New()
+	for _, id := range ids {
+		if !supported(id) {
+			continue
+		}
+		info, err := os.Lstat(workerFile(id))
+		if err == nil {
+			fmt.Fprintf(h, "%s %d %d %d\n", id, info.ModTime().UnixNano(), info.Size(), info.Mode())
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func installedWorkerPins() map[string]string {
+	result := make(map[string]string)
+	ids, _ := EnabledPlugins()
+	for _, id := range ids {
+		path := workerFile(id)
+		if !trusted(path, false) {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(f, (2<<20)+1))
+		f.Close()
+		if err == nil && n > 0 && n <= 2<<20 {
+			result[id] = fmt.Sprintf("%x", h.Sum(nil))
+		}
+	}
+	return result
+}

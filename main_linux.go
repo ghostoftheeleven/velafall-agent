@@ -66,7 +66,8 @@ func (m *metrics) sampleHost() error {
 func (m *metrics) readMemory(data []byte) error {
 	found := 0
 	for line := range bytes.Lines(data) {
-		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("Mem")) {
+		namePrefix := bytes.TrimSpace(line)
+		if !bytes.HasPrefix(namePrefix, []byte("Mem")) && !bytes.HasPrefix(namePrefix, []byte("Swap")) {
 			continue
 		}
 		var name, unit string
@@ -75,6 +76,12 @@ func (m *metrics) readMemory(data []byte) error {
 			continue
 		}
 		switch name {
+		case "SwapTotal:":
+			v := kb * 1024
+			m.SwapTotal = &v
+		case "SwapFree:":
+			v := kb * 1024
+			m.SwapFree = &v
 		case "MemTotal:":
 			m.MemoryTotalBytes = kb * 1024
 			found++
@@ -82,6 +89,9 @@ func (m *metrics) readMemory(data []byte) error {
 			m.MemoryAvailableBytes = kb * 1024
 			found++
 		}
+	}
+	if m.SwapFree == nil || m.SwapTotal == nil || *m.SwapFree > *m.SwapTotal {
+		m.SwapTotal, m.SwapFree = nil, nil
 	}
 	if found != 2 {
 		return errors.New("нет данных о памяти")

@@ -14,10 +14,11 @@ import (
 // State belongs to one installation. Only the sequential HTTPS loop changes
 // the schedule or reads the optional sensor. WSS requests an earlier sample.
 type agent struct {
-	client *http.Client
-	state  state
-	dir    string
-	sirena sirenaSensor
+	client   *http.Client
+	state    state
+	dir      string
+	sirena   sirenaSensor
+	previous counters
 }
 
 type sirenaJob struct {
@@ -55,6 +56,16 @@ func (s schedule) delay(previous schedule, elapsed time.Duration) time.Duration 
 }
 
 type metrics struct {
+	CPUCores               int          `json:"cpuCores,omitempty"`
+	CPUPercent             *float64     `json:"cpuPercent,omitempty"`
+	SwapTotal              *uint64      `json:"swapTotalBytes,omitempty"`
+	SwapFree               *uint64      `json:"swapFreeBytes,omitempty"`
+	ReceiveRate            *uint64      `json:"rxBytesPerSecond,omitempty"`
+	TransmitRate           *uint64      `json:"txBytesPerSecond,omitempty"`
+	System                 string       `json:"system,omitempty"`
+	Kernel                 string       `json:"kernel,omitempty"`
+	DockerVersion          string       `json:"dockerVersion,omitempty"`
+	Volumes                []volume     `json:"volumes,omitempty"`
 	Update                 *agentUpdate `json:"update,omitempty"`
 	Sirena                 any          `json:"sirena,omitempty"`
 	AppliedRevision        int64        `json:"appliedRevision"`
@@ -80,11 +91,12 @@ func sample() (metrics, error) {
 	return m, err
 }
 
-func (a agent) heartbeat(ctx context.Context, current *schedule) error {
+func (a *agent) heartbeat(ctx context.Context, current *schedule) error {
 	m, err := sample()
 	if err != nil {
 		return err
 	}
+	sampleCounters(&m, &a.previous)
 	if a.sirena != nil {
 		m.Sirena = a.sirena(ctx, current.Sirena, current.SirenaJob)
 		current.SirenaJob = nil

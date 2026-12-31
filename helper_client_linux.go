@@ -135,3 +135,29 @@ func listServices(ctx context.Context, socket string) ([]helper.Service, error) 
 	})
 	return slices.Compact(reply.Services), nil
 }
+
+func listWorkerPins(ctx context.Context, socket string, allowed []string) *map[string]string {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	conn, closeConn, err := dialHelper(ctx, socket)
+	if err != nil {
+		return nil
+	}
+	defer closeConn()
+	deadline, _ := ctx.Deadline()
+	if conn.SetDeadline(deadline) != nil || json.NewEncoder(conn).Encode(map[string]string{"type": "workerInventory"}) != nil {
+		return nil
+	}
+	var result helper.Result
+	if helper.ReadFrame(conn, helper.InventoryFrame, &result) != nil || result.Type != "workerInventory" || result.Code != 0 {
+		return nil
+	}
+	pins := map[string]string{}
+	for id, pin := range result.WorkerPins {
+		if !slices.Contains(allowed, id) || len(pin) != 64 || strings.Trim(pin, "0123456789abcdef") != "" {
+			return nil
+		}
+		pins[id] = pin
+	}
+	return &pins
+}

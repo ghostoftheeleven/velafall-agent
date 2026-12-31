@@ -27,11 +27,12 @@ type Task struct {
 }
 
 type Result struct {
-	Type   string `json:"type"`
-	ID     string `json:"id"`
-	Code   int    `json:"code"`
-	Stdout string `json:"stdout"`
-	Stderr string `json:"stderr"`
+	WorkerPins map[string]string `json:"workerPins,omitempty"`
+	Type       string            `json:"type"`
+	ID         string            `json:"id"`
+	Code       int               `json:"code"`
+	Stdout     string            `json:"stdout"`
+	Stderr     string            `json:"stderr"`
 }
 
 func (t Task) Result(code int) Result {
@@ -119,7 +120,15 @@ func executeWorker(ctx context.Context, t Task, path string) Result {
 
 func serveTask(reader io.Reader) Result {
 	var t Task
-	if ReadFrame(reader, MaxFrame, &t) != nil || !t.Valid(time.Now()) {
+	if ReadFrame(reader, MaxFrame, &t) != nil {
+		return t.Result(125)
+	}
+	// This local request takes no plugin, filename, arguments or job. It never downloads or starts code.
+	if t.Type == "workerInventory" && t.ID == "" && t.PluginID == "" && t.Operation == "" &&
+		t.WorkerSHA256 == "" && t.ExpiresAt == 0 && t.Payload == nil {
+		return Result{Type: "workerInventory", WorkerPins: installedWorkerPins()}
+	}
+	if !t.Valid(time.Now()) {
 		return t.Result(125)
 	}
 	guard, err := LockInstallation()

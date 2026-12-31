@@ -364,3 +364,38 @@ func TestStreamCancellationWithActiveTask(t *testing.T) {
 		t.Fatal("disconnect lost the shared claim")
 	}
 }
+
+func TestWorkerPinInventory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pins.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	digest := strings.Repeat("a", 64)
+	for _, id := range []string{"rustdesk", "unexpected"} {
+		done := make(chan bool, 1)
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				done <- false
+				return
+			}
+			defer conn.Close()
+			var m map[string]any
+			ok := json.NewDecoder(conn).Decode(&m) == nil && len(m) == 1 && m["type"] == "workerInventory"
+			err = json.NewEncoder(conn).Encode(helper.Result{Type: "workerInventory", WorkerPins: map[string]string{id: digest}})
+			done <- ok && err == nil
+		}()
+		pins := listWorkerPins(t.Context(), path, []string{"rustdesk"})
+		if !<-done {
+			t.Fatal("inventory protocol")
+		}
+		if id == "rustdesk" && (pins == nil || (*pins)[id] != digest) {
+			t.Fatal("missing pin")
+		}
+		if id != "rustdesk" && pins != nil {
+			t.Fatal("unexpected worker")
+		}
+	}
+}
